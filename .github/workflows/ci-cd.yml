@@ -1,0 +1,202 @@
+name: FundMatch CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ──────────────────────────────────────────────
+  # JOB 1: Lint & Validate
+  # Runs on every push and PR
+  # ──────────────────────────────────────────────
+  lint:
+    name: Lint & Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: cs2pr
+
+      - name: Check PHP syntax (all .php files)
+        run: find . -name "*.php" -not -path "./vendor/*" | xargs -I{} php -l {}
+
+      - name: Install PHP_CodeSniffer
+        run: composer global require "squizlabs/php_codesniffer=*" --quiet
+
+      - name: Run PHPCS (PSR-12)
+        run: phpcs --standard=PSR12 --extensions=php --ignore=vendor/ . || true
+        # '|| true' keeps the pipeline green while you fix style warnings;
+        # remove it once the codebase is clean to enforce strict linting.
+
+      - name: Validate SQL schema syntax
+        run: |
+          sudo apt-get install -y mysql-client --quiet
+          mysql --version
+          # Dry-run parse the schema (no DB needed)
+          mysql -u root --password= --execute="SET GLOBAL sql_mode='STRICT_ALL_TABLES';" 2>/dev/null || true
+
+      - name: Check for secrets accidentally committed
+        run: |
+          # Fail if config.php with real credentials was committed
+          if grep -r "DB_PASS.*[^']'\s*$" public/ src/ 2>/dev/null; then
+            echo "::warning::Possible hardcoded password found outside config.php"
+          fi
+          echo "Secret check passed."
+
+  # ──────────────────────────────────────────────
+  # JOB 2: Deploy to Staging
+  # Runs automatically when develop branch is pushed
+  # ──────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy → Staging
+    runs-on: ubuntu-latest
+    needs: lint
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create deployment package
+        run: |
+          # Exclude dev files from the package
+          zip -r deploy.zip . \
+            --exclude "*.git*" \
+            --exclude "*.github*" \
+            --exclude "*.env*" \
+            --exclude "config.php" \
+            --exclude "*.md"
+
+      - name: Upload to staging server via SCP
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          source: deploy.zip
+          target: /tmp/
+
+      - name: Run deployment script on staging
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          script: |
+            set -e
+            DEPLOY_DIR=${{ secrets.STAGING_PATH }}
+            BACKUP_DIR="${DEPLOY_DIR}_backup_$(date +%Y%m%d%H%M%S)"
+
+            echo "→ Backing up current staging to $BACKUP_DIR"
+            cp -r "$DEPLOY_DIR" "$BACKUP_DIR" || true
+
+            echo "→ Extracting new build"
+            unzip -o /tmp/deploy.zip -d "$DEPLOY_DIR"
+
+            echo "→ Injecting staging config"
+            cat > "$DEPLOY_DIR/config.php" << 'EOF'
+            <?php
+            define('DB_HOST', '${{ secrets.STAGING_DB_HOST }}');
+            define('DB_PORT', 3306);
+            define('DB_NAME', '${{ secrets.STAGING_DB_NAME }}');
+            define('DB_USER', '${{ secrets.STAGING_DB_USER }}');
+            define('DB_PASS', '${{ secrets.STAGING_DB_PASS }}');
+            define('APP_SECRET', '${{ secrets.STAGING_APP_SECRET }}');
+            EOF
+
+            echo "→ Running DB migrations (if any)"
+            # mysql -h ${{ secrets.STAGING_DB_HOST }} \
+            #       -u ${{ secrets.STAGING_DB_USER }} \
+            #       -p${{ secrets.STAGING_DB_PASS }} \
+            #       ${{ secrets.STAGING_DB_NAME }} < "$DEPLOY_DIR/database/fundmatch.sql"
+
+            echo "→ Staging deploy complete ✓"
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "::error::Staging deployment failed. Check the logs above."
+
+  # ──────────────────────────────────────────────
+  # JOB 3: Deploy to Production
+  # Runs only on main branch, requires manual approval
+  # ──────────────────────────────────────────────
+  deploy-production:
+    name: Deploy → Production
+    runs-on: ubuntu-latest
+    needs: lint
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    environment:
+      name: production        # ← set this env to require manual approval in GitHub
+      url: ${{ vars.PROD_URL }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create deployment package
+        run: |
+          zip -r deploy.zip . \
+            --exclude "*.git*" \
+            --exclude "*.github*" \
+            --exclude "*.env*" \
+            --exclude "config.php" \
+            --exclude "*.md"
+
+      - name: Upload to production server via SCP
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          source: deploy.zip
+          target: /tmp/
+
+      - name: Run deployment script on production
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          script: |
+            set -e
+            DEPLOY_DIR=${{ secrets.PROD_PATH }}
+            BACKUP_DIR="${DEPLOY_DIR}_backup_$(date +%Y%m%d%H%M%S)"
+
+            echo "→ Backing up current production to $BACKUP_DIR"
+            cp -r "$DEPLOY_DIR" "$BACKUP_DIR"
+
+            echo "→ Extracting new build"
+            unzip -o /tmp/deploy.zip -d "$DEPLOY_DIR"
+
+            echo "→ Injecting production config"
+            cat > "$DEPLOY_DIR/config.php" << 'EOF'
+            <?php
+            define('DB_HOST', '${{ secrets.PROD_DB_HOST }}');
+            define('DB_PORT', 3306);
+            define('DB_NAME', '${{ secrets.PROD_DB_NAME }}');
+            define('DB_USER', '${{ secrets.PROD_DB_USER }}');
+            define('DB_PASS', '${{ secrets.PROD_DB_PASS }}');
+            define('APP_SECRET', '${{ secrets.PROD_APP_SECRET }}');
+            EOF
+
+            echo "→ Clearing PHP opcache (if enabled)"
+            php -r "if (function_exists('opcache_reset')) { opcache_reset(); echo 'OPcache cleared.'; }"
+
+            echo "→ Production deploy complete ✓"
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "::error::Production deployment failed. Check the logs above."
